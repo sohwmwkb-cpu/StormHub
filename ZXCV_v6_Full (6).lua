@@ -105,7 +105,7 @@ end
 ---------------------------------------------------------------------
 local S = {
     Master = true, AntiFling = true, AntiFlinger = true, AntiCollide = true, AntiBang = true, AntiAttach = true,
-    AntiBodyMover = true, AntiTrip = true, AntiSit = true, AntiVoid = true, AntiAnchor = true,
+    AntiBodyMover = true, BangDodge = true, AntiTrip = true, AntiSit = true, AntiVoid = true, AntiAnchor = true,
     AntiFreeze = false, AntiTeleport = false, AntiCamera = false,
 }
 local T = { FlingVel = 70, SpinVel = 30, BangTime = 0.6, BangDist = 5, Escape = 24, TpDist = 50, FlingerVel = 80 }
@@ -718,6 +718,104 @@ bind(RunService.Stepped, function()
     end
 end)
 
+---------------------------------------------------------------------
+-- الهروب المستمر: إذا أحد التصق بك، تنتقل لأماكن قريبة بسرعة وبدون توقف
+-- لين يتركك (يعني ما يلحقك أحد)
+---------------------------------------------------------------------
+local dodge = nil
+local HOP_EVERY = 0.05 -- ثانية بين كل نقلة والثانية
+
+local function endDodge(msg)
+    dodge = nil
+    if msg then notify("مضاد المضايقة", msg, C.good) end
+end
+
+local function startDodge(p, now)
+    if dodge then
+        dodge.who[p] = true
+        dodge.chase = now
+        return
+    end
+    dodge = { who = { [p] = true }, start = now, chase = now, nextHop = 0, trail = {}, hops = 0 }
+    detect("Anti-Bang", p.DisplayName .. " لازم عليك — هروب مستمر بين الأماكن القريبة")
+end
+
+local function hopOnce(now)
+    -- موقع المهاجمين الحاليين لاختيار جهة بعيدة عنهم
+    local awaySum, n = Vector3.zero, 0
+    for p in pairs(dodge.who) do
+        local r = p.Character and p.Character:FindFirstChild("HumanoidRootPart")
+        if r then
+            awaySum += (hrp.Position - r.Position) * Vector3.new(1, 0, 1)
+            n += 1
+        end
+    end
+    local base = (awaySum.Magnitude > 0.1) and awaySum.Unit or hrp.CFrame.LookVector * Vector3.new(1, 0, 1)
+    local best
+    for _ = 1, 3 do
+        local dir = CFrame.Angles(0, math.rad(math.random(-140, 140)), 0):VectorToWorldSpace(base)
+        local dist = math.random(100, 100 + math.max(40, T.Escape * 10)) / 10 -- مسافة النقلة (10 إلى حوالي 34 وحدة)
+        local g = findGround(hrp.Position + dir * dist)
+        if g and math.abs(g.Y - hrp.Position.Y) < 25 then
+            best = g
+            break
+        end
+    end
+    if not best then return end
+    local look = hrp.CFrame.LookVector
+    killMotion()
+    hrp.CFrame = CFrame.new(best, best + Vector3.new(look.X, 0, look.Z))
+    hrp.AssemblyLinearVelocity = Vector3.zero
+    lastPos = hrp.Position -- حتى ما يتعارض مع مضاد النقل
+    stabUntil = now + 0.3
+    dodge.hops += 1
+    dodge.trail[#dodge.trail + 1] = { t = now, pos = best }
+end
+
+-- ترجع true إذا الهروب شغال هذا الإطار
+local function stepDodge(now)
+    if not dodge then return false end
+    if not (S.BangDodge and S.AntiBang) or hum.SeatPart or now - dodge.start > 90 then
+        endDodge()
+        return false
+    end
+    -- سجل النقلات الأخيرة (آخر ثانية تقريباً)
+    local trail = dodge.trail
+    while trail[1] and now - trail[1].t > 1 do table.remove(trail, 1) end
+
+    -- هل المهاجم لسا يلحقني؟ (قريب من مكاني الحالي أو من أي مكان مرّيت فيه قبل لحظات)
+    local chased, alive = false, false
+    for p in pairs(dodge.who) do
+        local r = p.Character and p.Character:FindFirstChild("HumanoidRootPart")
+        if r and p.Parent then
+            alive = true
+            ghostUntil[p] = math.max(ghostUntil[p] or 0, now + 4)
+            local pos = r.Position
+            if (pos - hrp.Position).Magnitude < 9 then
+                chased = true
+            else
+                for _, tp in ipairs(trail) do
+                    if (pos - tp.pos).Magnitude < 9 then chased = true; break end
+                end
+            end
+        end
+    end
+    if chased then dodge.chase = now end
+    if not alive then
+        endDodge("المضايق طلع من اللعبة")
+        return false
+    end
+    if now - dodge.chase > 2 then
+        endDodge("المضايق تركك — رجعت لوضعك الطبيعي")
+        return false
+    end
+    if now >= dodge.nextHop then
+        dodge.nextHop = now + HOP_EVERY
+        hopOnce(now)
+    end
+    return true
+end
+
 local function engineStep(dt)
     if not (S.Master and char and hrp and hrp.Parent and hum and hum.Health > 0 and lastSafe) then return end
     local now = os.clock()
@@ -812,6 +910,8 @@ local function engineStep(dt)
     end
 
     -- فحص الوصلات الغريبة
+    if stepDodge(now) then return end
+
     scanT += dt
     if scanT > 0.35 then
         scanT = 0
@@ -895,6 +995,12 @@ local function engineStep(dt)
                             if now - st.mem > 120 then st.reps = 0 end
                             st.reps += 1
                             st.t, st.flips, st.sign, st.glue, st.mem = 0, 0, 0, 0, now
+                            if S.BangDodge then
+                                flagAttacker(p, 25)
+                                startDodge(p, now)
+                                hopOnce(now)
+                                return
+                            end
                             local esc = math.min(T.Escape * (1 + 0.5 * math.min(st.reps - 1, 4)), 70)
                             local away = (hrp.Position - r.Position) * Vector3.new(1, 0, 1)
                             local look = hrp.CFrame.LookVector
@@ -1137,17 +1243,6 @@ local function buildMain()
     round(hlBar)
     loop(hlBar, 0.7, { Size = UDim2.fromOffset(3, 26) })
 
-    -- أسفل القائمة الجانبية: ساعة (تظهر إذا الشاشة تكفي)
-    if H >= 345 then
-        local clock = lbl(side, { AnchorPoint = Vector2.new(0, 1), Position = UDim2.new(0, 8, 1, -12), Size = UDim2.new(1, -16, 0, 18), Text = os.date("%H:%M:%S"), Font = Enum.Font.Code, TextSize = 12, TextColor3 = C.gold, TextXAlignment = Enum.TextXAlignment.Center, ZIndex = 6 })
-        task.spawn(function()
-            while clock.Parent and gui.Parent do
-                clock.Text = os.date("%H:%M:%S")
-                task.wait(1)
-            end
-        end)
-    end
-
     local content = new("Frame", { Position = UDim2.fromOffset(140, 58), Size = UDim2.new(1, -150, 1, -68), BackgroundTransparency = 1, ZIndex = 4 }, Main)
     local pages, bodies, tabBtns = {}, {}, UI.tabBtns
     local current
@@ -1306,7 +1401,7 @@ local function buildMain()
     local function panic()
         if UI.loading then return end
         S.Master = true
-        for _, k in ipairs({ "AntiFling", "AntiFlinger", "AntiCollide", "AntiAttach", "AntiBodyMover", "AntiBang", "AntiVoid" }) do S[k] = true end
+        for _, k in ipairs({ "AntiFling", "AntiFlinger", "AntiCollide", "AntiAttach", "AntiBodyMover", "AntiBang", "BangDodge", "AntiVoid" }) do S[k] = true end
         if hrp and hrp.Parent then
             hrp.AssemblyLinearVelocity = Vector3.zero
             hrp.AssemblyAngularVelocity = Vector3.zero
@@ -1342,7 +1437,8 @@ local function buildMain()
         { "AntiFling", "مضاد القذف", "يحد سرعتك حسب WalkSpeed، يوقف القذفة قبل الفيزياء، يرجعك لمكان قديم نظيف ويحدد المهاجم", "F", "Anti-Fling" },
         { "AntiFlinger", "مضاد القاذفين", "يكشف السرعة والدوران والاندفاع نحوك، يخفي المهاجم ويحظره للجلسة إذا كرر", "FL", "Anti-Flinger" },
         { "AntiCollide", "مضاد التصادم", "أجزاء الآخرين بلا تصادم وبلا كتلة، وأي حركة عنيفة منهم تُصفّر", "C", nil },
-        { "AntiBang", "مضاد المضايقة", "يكشف الاهتزاز والالتصاق والقرب الطويل، يهرب أبعد كل مرة ويتذكر المضايق", "B", "Anti-Bang" },
+        { "AntiBang", "مضاد المضايقة", "يكشف الاهتزاز والالتصاق والقرب الطويل ويتذكر المضايق (الهروب المستمر ضمن خيار مستقل)", "B", "Anti-Bang" },
+        { "BangDodge", "الهروب المستمر من المضايقة", "أول ما أحد يلزق عليك تنتقل بسرعة لأماكن قريبة وتستمر لين يتركك (يشتغل مع مضاد المضايقة)", "D", nil },
         { "AntiAttach", "مضاد الالتصاق", "يقطع الوصلات التي تربطك باللاعبين", "A", "Anti-Attach" },
         { "AntiBodyMover", "مضاد المحركات", "يحذف محركات القوة المفروضة عليك", "BM", "Anti-BodyMover" },
         { "AntiTrip", "مضاد السقوط", "يمنع السقوط والترنح الإجباري", "T", nil },
@@ -1898,15 +1994,6 @@ end)
 -- LOADING SCREEN
 ---------------------------------------------------------------------
 local function showLoader(onDone)
-    local SLOW = 1.6 -- سرعة التحميل: كبّر الرقم حتى تصير أبطأ
-    local fastTween = tween
-    local function tween(o, t, ...)
-        return fastTween(o, t * SLOW, ...)
-    end
-
-    ---------------------------------------------------------------
-    -- 1) الواجهة: ScreenGui مستقل يغطي الشاشة كاملة
-    ---------------------------------------------------------------
     local lg = Instance.new("ScreenGui")
     lg.Name = "ZXCVLoader"
     lg.ResetOnSpawn = false
@@ -1917,457 +2004,509 @@ local function showLoader(onDone)
     pcall(function() lg.ClipToDeviceSafeArea = false end)
     lg.Parent = gui.Parent
 
-    local VOID   = RGB(40, 30, 120)
-    local DEEP   = RGB(140, 80, 224)
-    local GOLD   = C.gold
-    local EMBER  = C.accent
-    local PALE   = C.text
-    local PLASMA = C.accent2
-
     local vp = (workspace.CurrentCamera and workspace.CurrentCamera.ViewportSize) or Vector2.new(900, 500)
-    local fit = math.min(vp.X / 620, vp.Y / 390)
+    local fit = math.min(vp.X / 440, vp.Y / 550, 1.5)
     local skipped = false
-    local rumble = 0
 
-    local function alive()
-        return lg.Parent ~= nil and gui.Parent ~= nil
-    end
+    -- ألوان غامقة ومريحة للعين
+    local STONE  = C.bg
+    local DARK   = RGB(30, 22, 92)
+    local IRON   = C.panel
+    local STEEL  = C.dim
+    local BRONZE = C.gold
+    local RUNE   = C.accent2
 
-    -- انتظار ينقطع إذا ضغط المستخدم "تخطي"
+    local function alive() return lg.Parent ~= nil and gui.Parent ~= nil end
     local function wait_(t)
-        local stop = os.clock() + t * SLOW
-        while alive() and not skipped and os.clock() < stop do
-            task.wait()
-        end
+        local stop = os.clock() + t
+        while alive() and not skipped and os.clock() < stop do task.wait() end
     end
 
-    ---------------------------------------------------------------
-    -- 2) أدوات البناء
-    ---------------------------------------------------------------
-    local function box(parent, x, y, w, h, color, z, tr)
+    local function box(parent, x, y, w, h, color, z)
         local f = Instance.new("Frame")
         f.AnchorPoint = Vector2.new(0.5, 0.5)
         f.Position = UDim2.new(0.5, x, 0.5, y)
         f.Size = UDim2.fromOffset(w, h)
         f.BackgroundColor3 = color
-        f.BackgroundTransparency = tr or 0
         f.BorderSizePixel = 0
         f.ZIndex = z or 1
         f.Parent = parent
         return f
     end
+    local function disc(parent, x, y, d, color, z)
+        local f = box(parent, x, y, d, d, color, z)
+        round(f)
+        return f
+    end
+    local textLayer = Instance.new("Frame")
+    textLayer.Size = UDim2.fromScale(1, 1)
+    textLayer.BackgroundTransparency = 1
+    textLayer.ZIndex = 30
+    textLayer.Parent = lg
 
-    local function text(parent, str, x, y, w, h, color, z, font)
+    local function text(str, y, w, h, color, font)
         local t = Instance.new("TextLabel")
         t.AnchorPoint = Vector2.new(0.5, 0.5)
-        t.Position = UDim2.new(0.5, x, 0.5, y)
-        t.Size = UDim2.fromOffset(w, h)
+        t.Position = UDim2.new(0.5, 0, 0.5, y * fit)
+        t.Size = UDim2.fromOffset(w * fit, h * fit)
         t.BackgroundTransparency = 1
         t.Text = str
         t.TextScaled = true
         t.TextColor3 = color
+        t.TextTransparency = 1
         t.Font = font or Enum.Font.Oswald
-        t.ZIndex = z or 10
-        t.Parent = parent
+        t.ZIndex = 30
+        t.Parent = textLayer
         return t
     end
-
-    local function outline(obj, color, thick, tr)
-        local s = Instance.new("UIStroke")
-        s.Color = color
-        s.Thickness = thick
-        s.Transparency = tr or 0
-        s.Parent = obj
-        return s
-    end
-
-    local function gradient(obj, a, b, c, rot)
-        local g = Instance.new("UIGradient")
-        g.Color = ColorSequence.new({ KP(0, a), KP(0.5, b), KP(1, c) })
-        g.Rotation = rot or 90
-        g.Parent = obj
-        return g
-    end
-
-    -- خط بين نقطتين (للبرق والدرع)
-    local function line(parent, x1, y1, x2, y2, thick, color, z)
-        local dx, dy = x2 - x1, y2 - y1
-        local len = math.sqrt(dx * dx + dy * dy)
-        local f = box(parent, (x1 + x2) / 2, (y1 + y2) / 2, len + thick * 0.6, thick, color, z)
-        f.Rotation = math.deg(math.atan2(dy, dx))
-        return f
-    end
-
-    local function fadeOut(obj, t)
-        tween(obj, t, { BackgroundTransparency = 1 }, Enum.EasingStyle.Quad)
-        task.delay(t * SLOW + 0.05, function() obj:Destroy() end)
-    end
-
-    ---------------------------------------------------------------
-    -- 3) الخلفية: بلاطات تغطي الشاشة (تتحطم بالنهاية)
-    ---------------------------------------------------------------
-    local tiles = {}
-    local COLS, ROWS = 10, 7
-    for cx = 0, COLS - 1 do
-        for cy = 0, ROWS - 1 do
-            local f = Instance.new("Frame")
-            f.AnchorPoint = Vector2.new(0.5, 0.5)
-            f.Position = UDim2.fromScale((cx + 0.5) / COLS, (cy + 0.5) / ROWS)
-            f.Size = UDim2.new(1 / COLS, 2, 1 / ROWS, 2)
-            f.BorderSizePixel = 0
-            f.BackgroundColor3 = VOID:Lerp(DEEP, (cy / (ROWS - 1)) ^ 2)
-            f.ZIndex = 1
-            f.Parent = lg
-            tiles[#tiles + 1] = { f = f, x = (cx + 0.5) / COLS, y = (cy + 0.5) / ROWS }
-        end
-    end
-
-    local function layer(name, z)
-        local f = Instance.new("Frame")
-        f.Name = name
-        f.Size = UDim2.fromScale(1, 1)
+    local function scaled(parent, z)
+        local f = box(parent, 0, 0, 0, 0, DARK, z)
         f.BackgroundTransparency = 1
-        f.ZIndex = z
-        f.Parent = lg
+        local s = Instance.new("UIScale")
+        s.Scale = fit
+        s.Parent = f
         return f
     end
-    local sky   = layer("Sky", 2)
-    local fx    = layer("FX", 6)
-    local stage = layer("Stage", 4)
-
-    -- المسرح الثابت (يتكيف مع أي شاشة)
-    local core = box(stage, 0, 0, 0, 0, VOID, 4, 1)
-    local coreScale = Instance.new("UIScale")
-    coreScale.Scale = fit
-    coreScale.Parent = core
 
     ---------------------------------------------------------------
-    -- 4) الأجواء: نجوم، جمرات، شعاع ضوء
+    -- بابا القلعة
     ---------------------------------------------------------------
-    local stars = {}
-    for i = 1, 60 do
-        local f = box(sky, 0, 0, 2, 2, PALE, 2, 0.4)
-        stars[i] = { f = f, x = math.random(), y = math.random(), p = math.random() * 6.28 }
-    end
+    local function makeDoor(side) -- -1 يسار ، 1 يمين
+        local door = Instance.new("Frame")
+        door.Size = UDim2.new(0.5, 1, 1, 0)
+        door.Position = UDim2.fromScale(side == -1 and 0 or 0.5, 0)
+        door.BackgroundColor3 = STONE
+        door.BorderSizePixel = 0
+        door.ClipsDescendants = true
+        door.Active = true
+        door.ZIndex = 2
+        door.Parent = lg
+        new("UIGradient", {
+            Color = ColorSequence.new(side == -1 and DARK or STONE, side == -1 and STONE or DARK),
+        }, door)
 
-    local embers = {}
-    for i = 1, 50 do
-        local s = math.random(2, 6)
-        local f = box(sky, 0, 0, s, s, (i % 3 == 0) and GOLD or EMBER, 3)
-        f.Rotation = 45
-        embers[i] = { f = f, x = math.random(), y = math.random(), v = math.random(6, 24) / 100 }
-    end
-
-    local horizon = box(sky, 0, 0, 0, 0, EMBER, 2, 0)
-    horizon.AnchorPoint = Vector2.new(0.5, 1)
-    horizon.Position = UDim2.fromScale(0.5, 1)
-    horizon.Size = UDim2.fromScale(1, 0.4)
-    local hg = Instance.new("UIGradient")
-    hg.Rotation = 90
-    hg.Transparency = NumberSequence.new({ NK(0, 1), NK(1, 0.55) })
-    hg.Parent = horizon
-
-    local born = os.clock()
-    local heart = RunService.RenderStepped:Connect(function(dt)
-        local now = os.clock() - born
-        for _, s in ipairs(stars) do
-            s.f.Position = UDim2.fromScale(s.x, s.y)
-            s.f.BackgroundTransparency = 0.55 + math.sin(now * 3 + s.p) * 0.4
+        -- ألواح الباب
+        for i = 1, 4 do
+            local plank = box(door, 0, 0, 2, 0, DARK, 3)
+            plank.Position = UDim2.fromScale(i / 5, 0.5)
+            plank.Size = UDim2.new(0, 3, 1, 0)
         end
-        for _, e in ipairs(embers) do
-            e.y -= e.v * dt
-            if e.y < -0.05 then
-                e.y = 1.05
-                e.x = math.random()
+        -- أحزمة حديد بمسامير
+        for _, y in ipairs({ 0.12, 0.5, 0.88 }) do
+            local band = box(door, 0, 0, 0, 0, IRON, 4)
+            band.Position = UDim2.fromScale(0.5, y)
+            band.Size = UDim2.new(1, 0, 0, 30 * fit)
+            stroke(band, DARK, 2, 0.2)
+            for i = 1, 6 do
+                local stud = disc(band, 0, 0, 11 * fit, BRONZE, 5)
+                stud.Position = UDim2.fromScale((i - 0.5) / 6, 0.5)
             end
-            e.f.Position = UDim2.fromScale(e.x + math.sin(now * 2 + e.v * 40) * 0.01, e.y)
         end
-        -- اهتزاز الكاميرا
-        rumble = math.max(0, rumble - dt * 40)
-        local ox = (math.random() - 0.5) * rumble * 0.35
-        local oy = (math.random() - 0.5) * rumble * 0.35
-        stage.Position = UDim2.fromOffset(ox, oy)
-        fx.Position = UDim2.fromOffset(ox * 0.5, oy * 0.5)
-    end)
+        -- حافة الوسط
+        local edge = box(door, 0, 0, 0, 0, BRONZE, 6)
+        edge.Position = UDim2.fromScale(side == -1 and 1 or 0, 0.5)
+        edge.Size = UDim2.new(0, 10, 1, 0)
 
-    -- زر التخطي
-    local skip = Instance.new("TextButton")
-    skip.AnchorPoint = Vector2.new(1, 0)
-    skip.Position = UDim2.new(1, -24, 0, 64)
-    skip.Size = UDim2.fromOffset(84, 30)
-    skip.BackgroundTransparency = 0.6
-    skip.BackgroundColor3 = VOID
-    skip.Text = "تخطي ››"
-    skip.TextColor3 = PALE
-    skip.TextSize = 15
-    skip.Font = Enum.Font.SourceSansBold
-    skip.ZIndex = 50
-    skip.Parent = lg
-    corner(skip, 6)
-    outline(skip, GOLD, 1, 0.5).ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+        -- نصف الختم (كل باب يشيل نصه)
+        local half = box(door, 0, 0, 0, 0, DARK, 7)
+        half.Position = UDim2.new(side == -1 and 1 or 0, 0, 0.5, 0)
+        half.BackgroundTransparency = 1
+        local hs = Instance.new("UIScale")
+        hs.Scale = fit
+        hs.Parent = half
+        local outer = disc(half, 0, 0, 140, IRON, 8)
+        stroke(outer, BRONZE, 4, 0)
+        local inner = disc(half, 0, 0, 96, DARK, 9)
+        local ring = stroke(inner, IRON, 3, 0)
+        disc(half, 0, 0, 28, BRONZE, 10)
+
+        -- سلاسل حديد
+        for k = 0, 15 do
+            local thin = k % 2 == 1
+            local link = box(door, 0, 0, (thin and 5 or 15) * fit, 24 * fit, DARK, 6)
+            link.Position = UDim2.new(side == -1 and 0.08 or 0.92, 0, 0, k * 18 * fit)
+            link.BackgroundTransparency = thin and 0 or 1
+            corner(link, 8)
+            stroke(link, IRON, 3 * fit, 0)
+        end
+        -- راية معلّقة
+        local banner = box(door, 0, 0, 58 * fit, 0, C.accent, 7)
+        banner.AnchorPoint = Vector2.new(0.5, 0)
+        banner.Position = UDim2.fromScale(side == -1 and 0.45 or 0.55, 0)
+        new("UIGradient", { Color = ColorSequence.new(C.panel, C.accent), Rotation = 90 }, banner)
+        stroke(banner, C.gold, 2, 0)
+        local mark = Instance.new("TextLabel")
+        mark.Size = UDim2.new(1, 0, 0, 44 * fit)
+        mark.Position = UDim2.new(0, 0, 1, -52 * fit)
+        mark.BackgroundTransparency = 1
+        mark.Text = "Z"
+        mark.TextScaled = true
+        mark.Font = Enum.Font.GothamBlack
+        mark.TextColor3 = C.gold
+        mark.ZIndex = 8
+        mark.Parent = banner
+        tween(banner, 1.4, { Size = UDim2.fromOffset(58 * fit, 150 * fit) }, Enum.EasingStyle.Back)
+
+        return { door = door, ring = ring }
+    end
+
+    local left, right = makeDoor(-1), makeDoor(1)
+
+    ---------------------------------------------------------------
+    -- المشهد فوق البابين
+    ---------------------------------------------------------------
+    local stage = scaled(lg, 12)
+
+    -- أقفال أفقية تنسحب قبل ما ينفتح الباب
+    local bolts = {}
+    for _, y in ipairs({ -34, 34 }) do
+        for side = -1, 1, 2 do
+            local b = box(stage, side * 92, y, 70, 13, IRON, 13)
+            corner(b, 4)
+            stroke(b, BRONZE, 1.5, 0.2)
+            bolts[#bolts + 1] = { f = b, x = side, y = y }
+        end
+    end
+
+    -- جواهر التحميل حول الختم
+    local gems = {}
+    for i = 1, 12 do
+        local a = math.rad(-90 + (i - 1) * 30)
+        local g = disc(stage, math.cos(a) * 88, math.sin(a) * 88, 13, DARK, 14)
+        gems[i] = { f = g, s = stroke(g, BRONZE, 2, 0.2), on = false }
+    end
+
+    -- المشاعل
+    local flames = {}
+    for side = -1, 1, 2 do
+        local x = side * 168
+        local pole = box(stage, x, 8, 9, 70, IRON, 13)
+        corner(pole, 3)
+        local cup = box(stage, x, -28, 30, 12, BRONZE, 14)
+        corner(cup, 4)
+        local halo = disc(stage, x, -46, 90, C.accent, 12)
+        halo.BackgroundTransparency = 0.9
+        loop(halo, 0.7, { Size = UDim2.fromOffset(104, 104), BackgroundTransparency = 0.93 })
+        for i = 1, 14 do
+            local f = disc(stage, x, -36, 10, C.accent2, 15)
+            flames[#flames + 1] = { f = f, x = x, p = i / 14, v = 0.8 + math.random() * 0.6 }
+        end
+    end
+
+    ---------------------------------------------------------------
+    -- السيف: مبني من شرائح حتى يتجمّع ويدور
+    ---------------------------------------------------------------
+    local clip = box(stage, 0, 0, 600, 900, DARK, 16)
+    clip.AnchorPoint = Vector2.new(0.5, 1)
+    clip.BackgroundTransparency = 1
+    clip.ClipsDescendants = true
+    local sword = box(clip, 0, 0, 0, 0, DARK, 16)
+    sword.Position = UDim2.new(0.5, 0, 1, -90)
+    -- فتحة القفل المتوهجة
+    local slot = box(stage, 0, 0, 0, 5, RUNE, 17)
+    round(slot)
+    sword.BackgroundTransparency = 1
+    local HD = 3
+    local hdScale = Instance.new("UIScale")
+    hdScale.Scale = 1 / HD
+    hdScale.Parent = sword
+
+    local aura = {}
+    for i = 1, 4 do
+        local a = box(sword, 0, -125 * HD, (40 + i * 22) * HD, (230 + i * 20) * HD, RUNE, 15)
+        a.BackgroundTransparency = 1
+        round(a)
+        aura[i] = a
+    end
+
+    local slices = {}
+    local function part(y0, y1, w0, w1, x, light, shade, z) -- من الأعلى y0 إلى الأسفل y1
+        local y, last = y0 * HD, y1 * HD
+        while y < last do
+            local w = (w0 + (w1 - w0) * (y - y0 * HD) / (last - y0 * HD)) * HD
+            for side = -1, 1, 2 do
+                local f = box(sword, 0, y, w / 2, 5, side == -1 and light or shade, z or 17)
+                f.AnchorPoint = Vector2.new(side == -1 and 1 or 0, 0)
+                f.BackgroundTransparency = 1
+                slices[#slices + 1] = { f = f, x = x * HD, y = y, w = w / 2, order = -y / (276 * HD), dir = (#slices % 4 < 2) and -1 or 1 }
+            end
+            y += 4
+        end
+    end
+
+    local SILVER, SHADE = RGB(236, 240, 255), RGB(150, 150, 210)
+    local GOLD2 = C.gold:Lerp(C.bg, 0.3)
+    part(-44, 0, 32, 2, 0, SILVER, SHADE)              -- رأس مدبب
+    part(-176, -44, 38, 32, 0, SILVER, SHADE)          -- النصل
+    part(-188, -176, 28, 28, 0, C.dim, C.panel2)
+    part(-204, -188, 104, 132, 0, C.gold, GOLD2, 19)   -- الواقي
+    for side = -1, 1, 2 do
+        part(-190, -178, 22, 14, side * 58, C.gold, GOLD2, 20)
+        part(-178, -166, 12, 2, side * 58, C.gold, GOLD2, 20)
+    end
+    part(-199, -193, 30, 30, 0, RUNE, C.accent, 21)    -- جوهرة الواقي
+    part(-248, -204, 16, 18, 0, C.panel2, C.panel)     -- المقبض
+    for _, y in ipairs({ -242, -228, -214 }) do
+        part(y, y + 4, 22, 22, 0, C.gold, GOLD2, 19)
+    end
+    part(-262, -248, 32, 20, 0, C.gold, GOLD2, 19)
+    part(-276, -262, 8, 32, 0, C.gold, GOLD2, 19)
+    part(-266, -258, 12, 12, 0, RUNE, C.accent, 21)
+
+    local groove = box(sword, 0, -108 * HD, 4 * HD, 128 * HD, RUNE, 18)
+    groove.BackgroundTransparency = 1
+    round(groove)
+    local shine = box(sword, 0, -44 * HD, 30 * HD, 5 * HD, C.text, 22)
+    shine.BackgroundTransparency = 1
+
+    -- forge: تجميع السيف (0 → 1) ، turn: دوران ثلاثي الأبعاد
+    local pose = { forge = 0, turn = 0, power = 0 }
+    local function drawSword(t)
+        local face = math.max(0.12, math.abs(math.cos(pose.turn)))
+        for _, s in ipairs(slices) do
+            local k = math.clamp((pose.forge * 1.6 - s.order * 0.6), 0, 1)
+            local e = 1 - (1 - k) ^ 3
+            local fly = (1 - e) * 260 * HD * s.dir
+            s.f.Position = UDim2.new(0.5, s.x * face + fly, 0.5, s.y)
+            s.f.Size = UDim2.fromOffset(math.ceil(s.w * face), 5)
+            s.f.BackgroundTransparency = 1 - e
+        end
+        groove.BackgroundTransparency = 1 - pose.power * (0.75 + math.sin(t * 7) * 0.25)
+        for i, a in ipairs(aura) do
+            a.BackgroundTransparency = 1 - pose.power * (0.13 - i * 0.022) * (1 + math.sin(t * 4 - i) * 0.3)
+        end
+        local run = (t * 0.7) % 1.6
+        shine.Position = UDim2.new(0.5, 0, 0.5, (-175 + run * 130) * HD)
+        shine.Size = UDim2.fromOffset(30 * face * HD, 5 * HD)
+        shine.BackgroundTransparency = (pose.forge >= 1 and run < 1) and 0.35 or 1
+    end
+
+    local function animatePose(key, goal, dur)
+        local from, t0 = pose[key], os.clock()
+        while alive() and not skipped do
+            local k = math.clamp((os.clock() - t0) / dur, 0, 1)
+            pose[key] = from + (goal - from) * (k * k * (3 - 2 * k))
+            if k >= 1 then break end
+            task.wait()
+        end
+    end
+
+    -- دائرة سحرية تدور حول الختم
+    local magic = {}
+    for i = 1, 36 do
+        local d = disc(stage, 0, 0, (i % 3 == 0) and 7 or 3, (i % 2 == 0) and RUNE or C.gold, 14)
+        d.BackgroundTransparency = 1
+        magic[i] = d
+    end
+
+    ---------------------------------------------------------------
+    -- النصوص وزر التخطي
+    ---------------------------------------------------------------
+    local title = text("Z  X  C  V", 144, 260, 56, C.gold, Enum.Font.GothamBlack)
+    stroke(title, DARK, 2, 0).ApplyStrokeMode = Enum.ApplyStrokeMode.Contextual
+    local sub = text("النسخة الأسطورية  •  v6.0", 184, 240, 17, C.accent)
+    local status = text("", 214, 300, 19, C.text)
+
+    local welcome = text("أهلاً " .. LP.DisplayName, 238, 300, 18, C.gold)
+    local track = box(textLayer, 0, 260 * fit, 240 * fit, 5, DARK, 30)
+    round(track)
+    stroke(track, C.accent2, 1, 0.4)
+    local fill = box(track, 0, 0, 0, 5, C.accent2, 31)
+    fill.AnchorPoint = Vector2.new(0, 0)
+    fill.Position = UDim2.new()
+    fill.Size = UDim2.fromScale(0, 1)
+    round(fill)
+
+    local motes = {}
+    for i = 1, 45 do
+        local d = disc(lg, 0, 0, math.random(2, 5), (i % 3 == 0) and C.gold or ((i % 3 == 1) and C.accent2 or C.accent), 11)
+        motes[i] = { f = d, x = math.random(), p = math.random(), v = math.random(4, 14) / 100 }
+    end
+
+    local skip = new("TextButton", {
+        AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -24, 0, 64), Size = UDim2.fromOffset(84, 30),
+        BackgroundColor3 = DARK, BackgroundTransparency = 0.3, Text = "تخطي ››", TextColor3 = STEEL,
+        TextSize = 13, Font = Enum.Font.GothamBold, ZIndex = 40,
+    }, lg)
+    corner(skip, 8)
     skip.Activated:Connect(function() skipped = true end)
 
-    ---------------------------------------------------------------
-    -- 5) المؤثرات: برق، وميض، موجة، شظايا
-    ---------------------------------------------------------------
-    local function flash(color, strength, t)
-        local f = box(lg, 0, 0, 0, 0, color, 40, 1 - strength)
-        f.Size = UDim2.fromScale(1, 1)
-        fadeOut(f, t)
-    end
-
-    local function bolt(tx, ty)
-        local x, y = tx + math.random(-160, 160), -vp.Y / 2 - 20
-        local steps = 11
-        for i = 1, steps do
-            local k = i / steps
-            local nx = x + (tx - x) / (steps - i + 1) + (i < steps and math.random(-34, 34) or 0)
-            local ny = -vp.Y / 2 + (ty + vp.Y / 2) * k
-            local glow = line(fx, x, y, nx, ny, 11, PLASMA, 7)
-            glow.BackgroundTransparency = 0.7
-            local hot = line(fx, x, y, nx, ny, 3, PALE, 8)
-            fadeOut(glow, 0.35)
-            fadeOut(hot, 0.28)
-            -- فرع جانبي
-            if i % 4 == 0 then
-                local branch = line(fx, nx, ny, nx + math.random(-90, 90), ny + math.random(30, 80), 2, PLASMA, 7)
-                fadeOut(branch, 0.25)
-            end
-            x, y = nx, ny
+    local born = os.clock()
+    local anim = RunService.RenderStepped:Connect(function()
+        local t = os.clock() - born
+        drawSword(t)
+        for _, m in ipairs(motes) do
+            local k = (m.p + t * m.v) % 1
+            m.f.Position = UDim2.fromScale(m.x + math.sin(t + m.p * 9) * 0.02, 1.02 - k * 1.05)
+            m.f.BackgroundTransparency = 0.25 + k * 0.7
         end
-        flash(PLASMA, 0.35, 0.3)
-        rumble = 22
-    end
+        for i, d in ipairs(magic) do
+            local a = i / 36 * math.pi * 2 + t * 0.9
+            local r = 108 + math.sin(t * 3 + i) * 4
+            d.Position = UDim2.new(0.5, math.cos(a) * r, 0.5, math.sin(a) * r)
+            d.BackgroundTransparency = 1 - pose.power * 0.9
+        end
+        for _, f in ipairs(flames) do
+            local k = (t * f.v + f.p) % 1
+            f.f.Position = UDim2.new(0.5, f.x + math.sin(t * 6 + f.p * 20) * 7 * k, 0.5, -36 - k * 48)
+            local d = 20 * (1 - k) + 2
+            f.f.Size = UDim2.fromOffset(d, d)
+            f.f.BackgroundColor3 = C.accent2:Lerp(C.accent, k)
+            f.f.BackgroundTransparency = 0.15 + k * 0.85
+        end
+    end)
 
-    local function shockwave(x, y, color, size)
-        local d = box(fx, x, y, 20, 20, color, 7, 1)
-        d.Rotation = 45
-        local s = outline(d, color, 5)
-        tween(d, 0.7, { Size = UDim2.fromOffset(size, size) }, Enum.EasingStyle.Quart)
-        tween(s, 0.7, { Transparency = 1, Thickness = 1 }, Enum.EasingStyle.Quad)
-        task.delay(0.75 * SLOW, function() d:Destroy() end)
-    end
-
-    local function debris(x, y, count, spread)
-        for i = 1, count do
-            local a = math.random() * math.pi * 2
-            local r = math.random(40, spread)
-            local s = math.random(3, 9)
-            local p = box(fx, x, y, s, s * math.random(1, 3), (i % 2 == 0) and GOLD or EMBER, 8)
-            p.Rotation = math.random(0, 360)
-            tween(p, 0.8, {
-                Position = UDim2.new(0.5, x + math.cos(a) * r, 0.5, y + math.sin(a) * r + 40),
-                Rotation = p.Rotation + 240,
-                BackgroundTransparency = 1,
-            }, Enum.EasingStyle.Quart)
-            task.delay(0.85 * SLOW, function() p:Destroy() end)
+    local function sparks(y, count)
+        for _ = 1, count do
+            local a = math.rad(math.random(190, 350))
+            local r = math.random(40, 130)
+            local s = disc(stage, 0, y, math.random(3, 6), (math.random() < 0.5) and C.gold or C.accent2, 25)
+            tween(s, 0.8, { Position = UDim2.new(0.5, math.cos(a) * r, 0.5, y + math.sin(a) * r + 70), BackgroundTransparency = 1 }, Enum.EasingStyle.Quad)
+            task.delay(0.85, function() s:Destroy() end)
         end
     end
 
-    ---------------------------------------------------------------
-    -- 6) المشهد الأول: ظلام ونبضة
-    ---------------------------------------------------------------
-    local pulse = box(core, 0, 0, 0, 2, GOLD, 10)
-    local whisper = text(core, "... شيء ما يستيقظ ...", 0, 34, 300, 24, PALE, 10)
-    whisper.TextTransparency = 1
-    tween(whisper, 0.6, { TextTransparency = 0.2 })
-    tween(pulse, 0.7, { Size = UDim2.fromOffset(520, 2) }, Enum.EasingStyle.Exponential)
-    wait_(0.75)
-    for _ = 1, 2 do
-        if skipped then break end
-        pulse.Size = UDim2.fromOffset(520, 14)
-        tween(pulse, 0.3, { Size = UDim2.fromOffset(520, 2) })
-        rumble = 10
-        wait_(0.38)
-    end
-    tween(whisper, 0.25, { TextTransparency = 1 })
-    tween(pulse, 0.25, { Size = UDim2.fromOffset(0, 2) }, Enum.EasingStyle.Quad)
-    wait_(0.3)
-    pulse:Destroy()
-    whisper:Destroy()
-
-    ---------------------------------------------------------------
-    -- 7) المشهد الثاني: البرق وسقوط الحروف
-    ---------------------------------------------------------------
-    local letters = {}
-    for i, ch in ipairs({ "Z", "X", "C", "V" }) do
-        local x = (i - 2.5) * 98
-        if not skipped then
-            bolt(x * fit, 0)
-        end
-        local l = text(core, ch, x, 0, 92, 112, PALE, 12, Enum.Font.Bangers)
-        l.TextTransparency = 1
-        local zoom = Instance.new("UIScale")
-        zoom.Scale = 3.2
-        zoom.Parent = l
-        gradient(l, PALE, GOLD, EMBER)
-        local edge = outline(l, C.bg, 4, 1)
-        tween(zoom, 0.22, { Scale = 1 }, Enum.EasingStyle.Quint, Enum.EasingDirection.In)
-        tween(l, 0.22, { TextTransparency = 0 })
-        tween(edge, 0.22, { Transparency = 0 })
-        letters[i] = { l = l, x = x }
-        wait_(0.22)
-        if not skipped then
-            rumble = 30
-            shockwave(x * fit, 0, GOLD, 260)
-            debris(x * fit, 40 * fit, 16, 170)
-        end
-        wait_(0.16)
-    end
-    wait_(0.3)
-
-    ---------------------------------------------------------------
-    -- 8) المشهد الثالث: الدرع يُرسم فوق الاسم
-    ---------------------------------------------------------------
-    for i, v in ipairs(letters) do
-        tween(v.l, 0.6, { Position = UDim2.new(0.5, v.x * 0.82, 0.5, -12), Size = UDim2.fromOffset(78, 94) }, Enum.EasingStyle.Back)
+    local function ringWave(color, size, delayTime)
+        task.delay(delayTime, function()
+            if not alive() then return end
+            local f = disc(stage, 0, 0, 30, color, 13)
+            f.BackgroundTransparency = 1
+            local s = stroke(f, color, 6, 0.1)
+            tween(f, 1, { Size = UDim2.fromOffset(size, size) }, Enum.EasingStyle.Quart)
+            tween(s, 1, { Transparency = 1, Thickness = 1 }, Enum.EasingStyle.Quad)
+            task.delay(1.05, function() f:Destroy() end)
+        end)
     end
 
-    local SHIELD = { { 0, -168 }, { 46, -152 }, { 42, -108 }, { 0, -76 }, { -42, -108 }, { -46, -152 }, { 0, -168 } }
-    for i = 1, #SHIELD - 1 do
-        local a, b = SHIELD[i], SHIELD[i + 1]
-        local seg = line(core, a[1], a[2], a[1], a[2], 4, GOLD, 11)
-        local full = line(core, a[1], a[2], b[1], b[2], 4, GOLD, 11)
-        local goal = { Position = full.Position, Size = full.Size }
-        seg.Rotation = full.Rotation
-        full:Destroy()
-        tween(seg, 0.12, goal, Enum.EasingStyle.Linear)
-        wait_(0.08)
-    end
-    local crest = text(core, "Z", 0, -124, 50, 58, PALE, 12, Enum.Font.Bangers)
-    gradient(crest, PALE, GOLD, EMBER)
-    shockwave(0, -124 * fit, PLASMA, 200)
-
-    -- أجنحة ضوئية على جانبي الدرع
-    local wings = {}
-    for side = -1, 1, 2 do
-        for i = 1, 5 do
-            local w = box(core, side * 56, -150 + i * 13, 0, 4, GOLD:Lerp(EMBER, i / 5), 10)
-            w.Rotation = side * (-14 + i * 3)
-            local len = 150 - i * 22
-            tween(w, 0.45 + i * 0.06, {
-                Size = UDim2.fromOffset(len, 4),
-                Position = UDim2.new(0.5, side * (56 + len / 2), 0.5, -156 + i * 13),
-            }, Enum.EasingStyle.Back)
-            wings[#wings + 1] = w
-        end
-    end
-
-    ---------------------------------------------------------------
-    -- 9) المشهد الرابع: تفعيل الحمايات وشريط الطاقة
-    ---------------------------------------------------------------
-    local sub = text(core, "النسخة الأسطورية  •  v6.0", 0, 52, 300, 22, GOLD, 12)
-    sub.TextTransparency = 1
-    tween(sub, 0.5, { TextTransparency = 0 })
-
-    local NAMES = { "مضاد القذف", "مضاد القاذفين", "مضاد المضايقة", "مضاد الالتصاق", "الرادار", "حارس الحركة" }
-    local chips = {}
-    for i, name in ipairs(NAMES) do
-        local col, row = (i - 1) % 3, math.floor((i - 1) / 3)
-        local chip = box(core, (1 - col) * 154, 86 + row * 32, 144, 25, C.bg, 10, 0.15)
-        corner(chip, 5)
-        local st = outline(chip, PALE, 1, 0.8)
-        local lab = text(chip, name, 8, 0, 112, 17, PALE, 11)
-        lab.TextTransparency = 0.6
-        local lamp = box(chip, -60, 0, 8, 8, EMBER, 11, 0.6)
-        lamp.Rotation = 45
-        chips[i] = { chip = chip, st = st, lab = lab, lamp = lamp, on = false }
-    end
-
-    local SEGS = 40
-    local segs = {}
-    for i = 1, SEGS do
-        local s = box(core, (i - (SEGS + 1) / 2) * 11.5, 157, 8, 14, PALE, 10, 0.88)
-        s.Rotation = 14
-        segs[i] = s
-    end
-    local pct = text(core, "0%", 0, 180, 120, 26, PALE, 12, Enum.Font.Bangers)
-
-    local DUR = 4.2 * SLOW
-    local start = os.clock()
-    local nextBolt = 0.9
-    while alive() and not skipped do
-        local t = os.clock() - start
-        local p = math.clamp(t / DUR, 0, 1)
-        local e = p * p * (3 - 2 * p)
-        pct.Text = math.floor(e * 100) .. "%"
-        for i, s in ipairs(segs) do
-            if i <= math.floor(e * SEGS) then
-                s.BackgroundTransparency = 0
-                local wave = (math.sin(t * 8 - i * 0.35) + 1) / 2
-                s.BackgroundColor3 = EMBER:Lerp(GOLD, i / SEGS):Lerp(PALE, wave * 0.45)
+    local function cracks()
+        for i = 1, 8 do
+            local a = math.rad(i * 45 + 22)
+            local x, y = math.cos(a) * 70, math.sin(a) * 70
+            for k = 1, 4 do
+                local a2 = a + math.rad(math.random(-28, 28))
+                local nx, ny = x + math.cos(a2) * 38, y + math.sin(a2) * 38
+                local c = box(stage, (x + nx) / 2, (y + ny) / 2, 0, 5 - k, RUNE, 12)
+                c.Rotation = math.deg(math.atan2(ny - y, nx - x))
+                task.delay(k * 0.07, function() tween(c, 0.15, { Size = UDim2.fromOffset(40, 5 - k) }) end)
+                x, y = nx, ny
             end
         end
-        for i, c in ipairs(chips) do
-            if not c.on and e >= i / (#chips + 0.5) then
-                c.on = true
-                tween(c.lab, 0.2, { TextTransparency = 0 })
-                tween(c.st, 0.2, { Transparency = 0, Color = GOLD })
-                c.lamp.BackgroundColor3 = C.good
-                c.lamp.BackgroundTransparency = 0
-                c.chip.Size = UDim2.fromOffset(156, 30)
-                tween(c.chip, 0.35, { Size = UDim2.fromOffset(144, 25) }, Enum.EasingStyle.Back)
-            end
-        end
-        if t > nextBolt then
-            nextBolt += 1.1
-            local side = (math.random() < 0.5) and -1 or 1
-            bolt(side * vp.X * 0.38, math.random(-60, 90))
-        end
-        if p >= 1 then break end
-        task.wait()
     end
 
     ---------------------------------------------------------------
-    -- 10) الخاتمة: شحن، انفجار، وتحطم الشاشة
+    -- القصة
     ---------------------------------------------------------------
-    if alive() and not skipped then
-        local ready = text(core, "⚔ جاهز للمعركة ⚔", 0, 180, 260, 30, GOLD, 13)
-        pct:Destroy()
-        rumble = 14
-        for i = 1, 24 do
-            local a = i / 24 * math.pi * 2
-            local ray = box(fx, math.cos(a) * 420, math.sin(a) * 420, 90, 3, (i % 2 == 0) and GOLD or PLASMA, 7)
-            ray.Rotation = math.deg(a)
-            tween(ray, 0.55, { Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(4, 3) }, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
-            task.delay(0.6 * SLOW, function() ray:Destroy() end)
+    wait_(0.5)
+    tween(title, 1, { TextTransparency = 0 })
+    tween(sub, 1.4, { TextTransparency = 0 })
+    tween(welcome, 1.8, { TextTransparency = 0 })
+    status.Text = "البوابة مقفولة..."
+    tween(status, 0.6, { TextTransparency = 0 })
+    wait_(1)
+
+    -- السيف يتجمّع قطعة قطعة
+    status.Text = "السيف يتشكّل..."
+    animatePose("forge", 1, 1.6)
+    ringWave(C.gold, 260, 0)
+    status.Text = "السيف يستيقظ..."
+    animatePose("power", 1, 0.6)
+    animatePose("turn", math.pi * 2, 1.3)
+
+    -- يرتفع ويشحن ثم يطعن
+    tween(sword, 0.8, { Position = UDim2.new(0.5, 0, 1, -130) }, Enum.EasingStyle.Sine)
+    ringWave(RUNE, 200, 0.2)
+    wait_(1)
+    tween(slot, 0.2, { Size = UDim2.fromOffset(54, 5) })
+    tween(sword, 0.2, { Position = UDim2.new(0.5, 0, 1, 45) }, Enum.EasingStyle.Quint, Enum.EasingDirection.In)
+    wait_(0.2)
+    if not skipped then
+        sparks(0, 34)
+        ringWave(C.text, 340, 0)
+        ringWave(RUNE, 460, 0.12)
+        ringWave(C.gold, 580, 0.24)
+        cracks()
+        for i = 1, 8 do
+            stage.Position = UDim2.new(0.5, 0, 0.5, (i % 2 == 0 and 1 or -1) * (9 - i))
+            task.wait(0.025)
         end
-        wait_(0.65)
-        ready.TextColor3 = PALE
-        for i = 1, 3 do
-            task.delay(i * 0.09, function()
-                if alive() then shockwave(0, 0, (i == 2) and PLASMA or GOLD, 500 + i * 220) end
-            end)
+        stage.Position = UDim2.fromScale(0.5, 0.5)
+        -- يغوص ببطء لحد الواقي
+        status.Text = "السيف يدخل القفل..."
+        tween(sword, 1.1, { Position = UDim2.new(0.5, 0, 1, 162) }, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut)
+        for _ = 1, 5 do
+            sparks(0, 9)
+            wait_(0.22)
         end
-        debris(0, 0, 60, 480)
-        flash(PALE, 1, 0.6)
-        rumble = 45
+        ringWave(RUNE, 300, 0)
+    end
+    left.ring.Color = RUNE
+    right.ring.Color = RUNE
+
+    -- الجواهر تضوي وحدة وحدة (شريط التحميل)
+    local STEPS = { "فك القفل الأول...", "تفعيل مضاد القذف...", "تجهيز مضاد المضايقة...", "تشغيل الرادار..." }
+    for i, g in ipairs(gems) do
+        if skipped or not alive() then break end
+        g.on = true
+        tween(g.f, 0.3, { BackgroundColor3 = RUNE })
+        g.s.Color = C.gold
+        g.f.Size = UDim2.fromOffset(20, 20)
+        tween(g.f, 0.4, { Size = UDim2.fromOffset(13, 13) }, Enum.EasingStyle.Back)
+        status.Text = STEPS[math.ceil(i / 3)] .. "  " .. math.floor(i / 12 * 100) .. "%"
+        tween(fill, 0.3, { Size = UDim2.fromScale(i / 12, 1) })
         wait_(0.3)
     end
 
-    if alive() then
-        skip:Destroy()
-        flash(GOLD, 0.5, 0.4)
-        stage.Visible = false
-        sky.Visible = false
-        for _, t in ipairs(tiles) do
-            local dx, dy = t.x - 0.5, t.y - 0.5
-            local delayTime = math.sqrt(dx * dx + dy * dy) * 0.5
-            local edge = outline(t.f, GOLD, 2, 0.2)
-            task.delay(delayTime, function()
-                tween(t.f, 0.65, {
-                    Position = UDim2.fromScale(t.x + dx * 0.7, t.y + dy * 0.7 + 0.25),
-                    Size = UDim2.fromOffset(0, 0),
-                    Rotation = math.random(-200, 200),
-                    BackgroundTransparency = 0.3,
-                }, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
-                tween(edge, 0.65, { Transparency = 1 }, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
-            end)
+    if alive() and not skipped then
+        status.Text = "السيف يدوّر القفل..."
+        animatePose("turn", math.pi * 4, 1)
+        ringWave(C.gold, 420, 0)
+        status.Text = "انفتحت البوابة"
+        for _, b in ipairs(bolts) do
+            tween(b.f, 0.6, { Position = UDim2.new(0.5, b.x * 175, 0.5, b.y), BackgroundTransparency = 1 }, Enum.EasingStyle.Back, Enum.EasingDirection.In)
         end
-        task.wait(1.1 * SLOW)
+        wait_(0.8)
     end
 
-    heart:Disconnect()
+    -- السيف يصعد والباب ينفتح
+    if alive() then
+        skip:Destroy()
+        tween(sword, 0.8, { Position = UDim2.new(0.5, 0, 1, -800) }, Enum.EasingStyle.Back, Enum.EasingDirection.In)
+        task.wait(0.5)
+        -- كل شي فوق الباب يختفي بهدوء
+        anim:Disconnect()
+        for _, m in ipairs(motes) do m.f:Destroy() end
+        for _, d in ipairs({ track, fill }) do tween(d, 0.4, { BackgroundTransparency = 1 }) end
+        for _, d in ipairs(stage:GetDescendants()) do
+            if d ~= sword and not d:IsDescendantOf(sword) then
+                if d:IsA("Frame") then
+                    tween(d, 0.4, { BackgroundTransparency = 1 })
+                elseif d:IsA("TextLabel") then
+                    tween(d, 0.4, { TextTransparency = 1 })
+                elseif d:IsA("UIStroke") then
+                    tween(d, 0.4, { Transparency = 1 })
+                end
+            end
+        end
+        for _, d in ipairs(textLayer:GetDescendants()) do
+            if d:IsA("TextLabel") then
+                tween(d, 0.4, { TextTransparency = 1 })
+            elseif d:IsA("UIStroke") then
+                tween(d, 0.4, { Transparency = 1 })
+            end
+        end
+        -- شعاع ضوء من فتحة الباب
+        local beam = box(lg, 0, 0, 0, 0, RUNE, 1)
+        beam.Size = UDim2.new(0, 0, 1, 0)
+        beam.BackgroundTransparency = 0.55
+        new("UIGradient", { Transparency = NumberSequence.new({ NK(0, 1), NK(0.5, 0), NK(1, 1) }) }, beam)
+        tween(beam, 2, { Size = UDim2.fromScale(1.2, 1), BackgroundTransparency = 1 }, Enum.EasingStyle.Sine)
+        task.wait(0.4)
+        tween(left.door, 2, { Position = UDim2.new(-0.52, 0, 0, 0) }, Enum.EasingStyle.Quart, Enum.EasingDirection.InOut)
+        tween(right.door, 2, { Position = UDim2.new(1.02, 0, 0, 0) }, Enum.EasingStyle.Quart, Enum.EasingDirection.InOut)
+        task.wait(2.05)
+    end
+
+    anim:Disconnect()
     lg:Destroy()
     if gui.Parent and onDone then onDone() end
 end
